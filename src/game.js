@@ -1,0 +1,679 @@
+// game.js — Driftlight game engine.
+//
+// Signal-agnostic on purpose: the engine never imports the Presage SDK.
+// A signal adapter feeds it breathing samples through pushSignal(); the
+// same engine runs in Electron (real SmartSpectra signal) and in a plain
+// browser (simulated signal) with no changes. That split is what lets the
+// game be tested without a camera or an API key.
+//
+// Coordinate system: a fixed logical canvas of W x H (see constructor),
+// letterboxed into whatever real pixel size the canvas has.
+
+'use strict';
+
+const W = 960;
+const H = 600;
+
+// Phases of a run.
+const Phase = Object.freeze({
+  ATTRACT: 'attract',       // idle title screen
+  CALIBRATING: 'calibrating', // learning the player's breath range
+  PLAYING: 'playing',
+  FINISHED: 'finished',
+});
+
+const RUN_SECONDS = 75;
+const CALIBRATE_SECONDS = 9;    // first-time: watch the breath to learn its range
+const READY_SECONDS = 3;        // replay: we already know the range, just count in
+const GATE_INTERVAL = 3.6;      // seconds between gate centers
+const GATE_TRAVEL = 6.2;        // seconds a gate takes to cross the screen
+
+// Gate travel geometry. Gates slide from GATE_X_START (off-screen right) to
+// GATE_X_END (off-screen left). The lantern sits at LANTERN_X, so a gate is
+// scored at exactly the moment it reaches the lantern plane — SCORE_PROG — which
+// keeps the hit check in sync with what the player sees.
+const GATE_X_START = W + 60;
+const GATE_X_END = -60;
+const LANTERN_X = Math.round(W * 0.6);
+const SCORE_PROG = (GATE_X_START - LANTERN_X) / (GATE_X_START - GATE_X_END);
+
+const RANKS = [
+  { min: 0,    name: 'Spark' },
+  { min: 1200, name: 'Ember' },
+  { min: 2600, name: 'Lantern' },
+  { min: 4200, name: 'Beacon' },
+  { min: 6000, name: 'Wildfire' },
+];
+
+function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+
+// Turns the SDK's arbitrary-unit breathing trace into a stable 0..1 position.
+// The real signal drifts in baseline and carries occasional large spikes (face
+// re-acquisition, motion), so instead of raw min/max — which one spike can
+// permanently squash — we track a slow baseline (mean) and the typical
+// breathing amplitude (mean absolute deviation) with time-based smoothing, and
+// map the live value to 0..1 around that. Spikes are clamped before they can
+// distort the statistics, and everything adapts to the actual sample rate.
+class BreathNormalizer {
+  constructor() { this.reset(); }
+  reset() {
+    this.mean = null;   // slow baseline
+    this.dev = 0;       // typical breathing amplitude (mean abs deviation)
+    this.samples = 0;
+    this._t = 0;
+  }
+  push(v) {
+    if (!isFinite(v)) return;
+    const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    this.samples++;
+    if (this.mean === null) { this.mean = v; this.dev = 0; this._t = now; return; }
+    let dt = (now - this._t) / 1000;
+    this._t = now;
+    if (!(dt > 0)) dt = 1 / 30;
+    if (dt > 1) dt = 1;                       // after a stall, don't lurch
+    // Reject extreme spikes so a single bad frame can't stretch the range.
+    if (this.dev > 1e-6) {
+      const lo = this.mean - 6 * this.dev, hi = this.mean + 6 * this.dev;
+      if (v < lo) v = lo; else if (v > hi) v = hi;
+    }
+    // Time-based EMA: baseline ~12 s (well above a breath cycle, so it tracks
+    // drift, not the wave itself); amplitude ~4 s.
+    const aMean = 1 - Math.exp(-dt / 12);
+    const aDev = 1 - Math.exp(-dt / 4);
+    this.mean += (v - this.mean) * aMean;
+    this.dev += (Math.abs(v - this.mean) - this.dev) * aDev;
+  }
+  ready() { return this.samples > 30 && this.dev > 1e-4; }
+  norm(v) {
+    if (!this.ready()) return 0.5;
+    // +/- ~1.6 mean-deviations fill the full travel; deep breaths reach the
+    // high/low gates, calm breathing hovers near the middle.
+    return clamp(0.5 + (v - this.mean) / (3.2 * this.dev), 0, 1);
+  }
+}
+
+class DriftlightGame {
+  /**
+   * @param {HTMLCanvasElement} canvas
+   * @param {object} opts
+   * @param {(state:object)=>void} [opts.onState]  called when phase/score change
+   * @param {boolean} [opts.calmMode]  no misses end the run; score only
+   */
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.onState = opts.onState || (() => {});
+    this.calmMode = !!opts.calmMode;
+
+    this.norm = new BreathNormalizer();
+
+    // Latest signal from the adapter.
+    this.sig = {
+      breath: 0.5,       // normalized 0..1 (1 = full inhale, top)
+      breathingRate: null,
+      pulse: null,
+      valid: false,
+      hint: 'Waiting for the camera…',
+    };
+
+    this.breathPos = 0.5;    // smoothed lantern position 0..1
+    this.wave = [];          // recent normalized breath values for the strip
+    this.WAVE_LEN = 240;
+
+    this.phase = Phase.ATTRACT;
+    this.score = 0;
+    this.combo = 0;
+    this.bestCombo = 0;
+    this.hits = 0;
+    this.gatesSeen = 0;
+    this.calmSum = 0;
+    this.calmCount = 0;
+
+    this.gates = [];
+    this.runStart = 0;
+    this.calibStart = 0;
+    this.lastGateAt = 0;
+    this.nextHigh = true;
+
+    this.popups = [];        // floating score text
+    this._raf = null;
+    this._last = performance.now();
+    this._attractT = 0;
+    this._idleSince = performance.now();
+    this._calibDur = CALIBRATE_SECONDS;
+    this._newBest = false;
+    this._comboFlash = 0;    // brief glow when the combo climbs
+
+    this.highScore = this._loadHigh();
+
+    this._emit();
+    this._loop = this._loop.bind(this);
+    this._raf = requestAnimationFrame(this._loop);
+  }
+
+  // ---- public API ---------------------------------------------------------
+
+  // Called by the signal adapter, as often as it likes.
+  pushSignal(s) {
+    if (typeof s.breathRaw === 'number') {
+      this.norm.push(s.breathRaw);
+      this.sig.breath = this.norm.norm(s.breathRaw);
+    } else if (typeof s.breath === 'number') {
+      this.sig.breath = clamp(s.breath, 0, 1);
+    }
+    if (s.breathingRate != null) this.sig.breathingRate = s.breathingRate;
+    if (s.pulse != null) this.sig.pulse = s.pulse;
+    if (s.valid != null) this.sig.valid = s.valid;
+    if (s.hint != null) this.sig.hint = s.hint;
+  }
+
+  // Begin: calibrate first, then auto-roll into the run. On a replay we already
+  // know the player's breath range, so we keep it and just count them back in.
+  begin() {
+    if (this.phase === Phase.PLAYING || this.phase === Phase.CALIBRATING) return;
+    const replay = this.norm.ready();
+    if (!replay) this.norm.reset();
+    this._calibDur = replay ? READY_SECONDS : CALIBRATE_SECONDS;
+    this.phase = Phase.CALIBRATING;
+    this.calibStart = performance.now();
+    this._resetRun();
+    this._emit();
+  }
+
+  toAttract() {
+    this.phase = Phase.ATTRACT;
+    this._idleSince = performance.now();
+    this._emit();
+  }
+
+  setCalmMode(on) { this.calmMode = !!on; }
+
+  destroy() { if (this._raf) cancelAnimationFrame(this._raf); this._raf = null; }
+
+  // ---- internals ----------------------------------------------------------
+
+  _resetRun() {
+    this.score = 0; this.combo = 0; this.bestCombo = 0; this.hits = 0;
+    this.gatesSeen = 0; this.calmSum = 0; this.calmCount = 0;
+    this.gates = []; this.popups = [];
+    this.nextHigh = true; this.lastGateAt = -999;
+  }
+
+  _startPlaying() {
+    this.phase = Phase.PLAYING;
+    this.runStart = performance.now();
+    this.lastGateAt = -GATE_INTERVAL; // spawn one promptly
+    this._emit();
+  }
+
+  _finish() {
+    this.phase = Phase.FINISHED;
+    this._newBest = this.score > this.highScore && this.score > 0;
+    if (this._newBest) { this.highScore = this.score; this._saveHigh(); }
+    this._idleSince = performance.now();
+    this._emit();
+  }
+
+  rank() {
+    let r = RANKS[0].name;
+    for (const row of RANKS) if (this.score >= row.min) r = row.name;
+    return r;
+  }
+
+  _calm() {
+    // 0..1 steadiness-and-calm proxy from breathing rate (slow = calm) and
+    // pulse (low = calm). Both optional; informational, never medical.
+    let c = 0.5;
+    const br = this.sig.breathingRate;
+    if (br != null) c = clamp(1 - (br - 5) / 16, 0.2, 1); // ~5/min -> calm
+    const p = this.sig.pulse;
+    if (p != null) c = (c + clamp(1 - (p - 55) / 55, 0.2, 1)) / 2;
+    return c;
+  }
+
+  _spawnGate(nowT) {
+    const high = this.nextHigh;
+    this.nextHigh = !this.nextHigh;
+    // Opening center: high gate near top (inhale), low gate near bottom.
+    const center = high ? 0.80 : 0.20;
+    const half = 0.17; // tolerance (normalized)
+    this.gates.push({ t0: nowT, center, half, high, scored: false, result: null });
+  }
+
+  _loop(now) {
+    const dt = Math.min(0.05, (now - this._last) / 1000);
+    this._last = now;
+    this._attractT += dt;
+
+    // Smooth lantern toward the breath position.
+    this.breathPos = lerp(this.breathPos, this.sig.breath, 0.18);
+    if (this._comboFlash > 0) this._comboFlash = Math.max(0, this._comboFlash - dt * 2.2);
+
+    // Record wave strip.
+    this.wave.push(this.sig.breath);
+    if (this.wave.length > this.WAVE_LEN) this.wave.shift();
+
+    if (this.phase === Phase.CALIBRATING) {
+      const el = (now - this.calibStart) / 1000;
+      if (el >= this._calibDur && this.norm.ready()) this._startPlaying();
+    } else if (this.phase === Phase.PLAYING) {
+      this._updatePlay(now, dt);
+    } else if (this.phase === Phase.FINISHED) {
+      // Booth-friendly: drift back to the title after a while idle.
+      if (now - this._idleSince > 28000) this.toAttract();
+    }
+
+    // Popups decay.
+    for (const p of this.popups) { p.life -= dt; p.y -= 24 * dt; }
+    this.popups = this.popups.filter((p) => p.life > 0);
+
+    this._draw();
+    this._raf = requestAnimationFrame(this._loop);
+  }
+
+  _updatePlay(now, dt) {
+    const runT = (now - this.runStart) / 1000;
+    if (runT >= RUN_SECONDS) { this._finish(); return; }
+
+    // Spawn gates on a steady cadence.
+    if (runT - this.lastGateAt >= GATE_INTERVAL) {
+      this.lastGateAt = runT;
+      this._spawnGate(runT);
+    }
+
+    const calm = this._calm();
+    this.calmSum += calm; this.calmCount++;
+
+    // Score each gate exactly when it reaches the lantern plane (SCORE_PROG),
+    // so the check lands on the frame the player sees the gate at the lantern.
+    for (const g of this.gates) {
+      const prog = (runT - g.t0) / GATE_TRAVEL; // 0 at right edge, 1 at left edge
+      if (!g.scored && prog >= SCORE_PROG) {
+        g.scored = true;
+        this.gatesSeen++;
+        const within = Math.abs(this.breathPos - g.center) <= g.half;
+        if (within) {
+          g.result = 'hit';
+          this.hits++;
+          this.combo++;
+          this.bestCombo = Math.max(this.bestCombo, this.combo);
+          this._comboFlash = 1;
+          const gained = Math.round((100 + Math.min(this.combo, 10) * 10) * (0.6 + 0.8 * calm));
+          this.score += gained;
+          this.popups.push({ x: LANTERN_X, y: this._gy(g.center) - 22, life: 1.1, text: '+' + gained, good: true });
+        } else if (this.calmMode) {
+          // Calm mode never fails: a near-miss still drifts through for a small
+          // reward and keeps the combo. For accessibility / wind-down play.
+          g.result = 'soft';
+          this.combo++;
+          this.bestCombo = Math.max(this.bestCombo, this.combo);
+          const gained = Math.round((40 + Math.min(this.combo, 10) * 6) * (0.6 + 0.8 * calm));
+          this.score += gained;
+          this.popups.push({ x: LANTERN_X, y: this._gy(this.breathPos) - 22, life: 1.0, text: '+' + gained, good: true });
+        } else {
+          g.result = 'miss';
+          this.combo = 0;
+          this.popups.push({ x: LANTERN_X, y: this._gy(this.breathPos) - 22, life: 1.0, text: 'drift', good: false });
+        }
+        this._emit();
+      }
+    }
+    // Drop gates that have fully crossed.
+    this.gates = this.gates.filter((g) => (runT - g.t0) / GATE_TRAVEL < 1.15);
+  }
+
+  // Map normalized breath (0 bottom .. 1 top) to a y pixel inside the play area.
+  _gy(n) {
+    const top = 90, bottom = H - 150;
+    return lerp(bottom, top, clamp(n, 0, 1));
+  }
+
+  // ---- rendering ----------------------------------------------------------
+
+  _draw() {
+    const ctx = this.ctx;
+    const cw = this.canvas.width, ch = this.canvas.height;
+    // Letterbox transform.
+    const scale = Math.min(cw / W, ch / H);
+    const ox = (cw - W * scale) / 2, oy = (ch - H * scale) / 2;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = '#05070f';
+    ctx.fillRect(0, 0, cw, ch);
+    ctx.setTransform(scale, 0, 0, scale, ox, oy);
+
+    this._drawSky();
+    this._drawWater();
+
+    if (this.phase === Phase.ATTRACT) { this._drawAttract(); return; }
+
+    this._drawGates();
+    this._drawLantern();
+    this._drawVignette();
+    this._drawWaveStrip();
+    this._drawHud();
+
+    if (this.phase === Phase.CALIBRATING) this._drawCalibrate();
+    if (this.phase === Phase.FINISHED) this._drawFinished();
+  }
+
+  _drawSky() {
+    const ctx = this.ctx;
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, '#0a1230');
+    g.addColorStop(0.6, '#0b1b3a');
+    g.addColorStop(1, '#071427');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+    // Stars (static-ish, cheap).
+    ctx.fillStyle = 'rgba(200,220,255,0.5)';
+    for (let i = 0; i < 60; i++) {
+      const x = (i * 97) % W;
+      const y = (i * 53) % (H - 200);
+      const tw = 0.4 + 0.6 * Math.abs(Math.sin(this._attractT * 0.6 + i));
+      ctx.globalAlpha = 0.25 * tw;
+      ctx.fillRect(x, y, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  _drawWater() {
+    const ctx = this.ctx;
+    const wy = H - 150;
+    const g = ctx.createLinearGradient(0, wy, 0, H);
+    g.addColorStop(0, 'rgba(40,90,140,0.35)');
+    g.addColorStop(1, 'rgba(10,30,60,0.6)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.moveTo(0, wy);
+    for (let x = 0; x <= W; x += 20) {
+      const y = wy + Math.sin(x * 0.02 + this._attractT * 1.2) * 4;
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath();
+    ctx.fill();
+  }
+
+  _drawVignette() {
+    const ctx = this.ctx;
+    const g = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.8);
+    g.addColorStop(0, 'rgba(0,0,0,0)');
+    g.addColorStop(1, 'rgba(0,0,0,0.38)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  _drawGates() {
+    const ctx = this.ctx;
+    const runT = this.phase === Phase.PLAYING ? (performance.now() - this.runStart) / 1000 : -1;
+    for (const g of this.gates) {
+      const prog = (runT - g.t0) / GATE_TRAVEL;
+      const x = lerp(GATE_X_START, GATE_X_END, prog);
+      const topY = 70, botY = H - 150;
+      const openTop = this._gy(g.center + g.half); // smaller y (higher)
+      const openBot = this._gy(g.center - g.half); // larger y (lower)
+      // Neutral until scored, then green (hit), gold (calm-mode soft), red (miss).
+      let edge = '#8fb0e6', fill = 'rgba(70,95,150,0.45)';
+      if (g.result === 'hit') { edge = '#8ef0bd'; fill = 'rgba(70,170,120,0.5)'; }
+      else if (g.result === 'soft') { edge = '#ffd37a'; fill = 'rgba(180,150,70,0.45)'; }
+      else if (g.result === 'miss') { edge = '#f0a0a0'; fill = 'rgba(170,80,80,0.45)'; }
+      const pw = 14;
+      // Solid pillars above and below the opening (the gap between is clear).
+      ctx.fillStyle = fill;
+      this._roundRect(x - pw / 2, topY, pw, openTop - topY, 6); ctx.fill();
+      this._roundRect(x - pw / 2, openBot, pw, botY - openBot, 6); ctx.fill();
+      // Bright caps at the opening edges.
+      ctx.fillStyle = edge;
+      this._roundRect(x - 16, openTop - 5, 32, 5, 2); ctx.fill();
+      this._roundRect(x - 16, openBot, 32, 5, 2); ctx.fill();
+      // Soft glow filling the opening, so the pass-through reads at a glance.
+      const gg = ctx.createLinearGradient(x - 10, 0, x + 10, 0);
+      gg.addColorStop(0, 'rgba(255,220,150,0)');
+      gg.addColorStop(0.5, g.result === 'miss' ? 'rgba(240,150,150,0.18)' : 'rgba(255,220,150,0.20)');
+      gg.addColorStop(1, 'rgba(255,220,150,0)');
+      ctx.fillStyle = gg;
+      ctx.fillRect(x - 10, openTop, 20, openBot - openTop);
+      // Anticipation chevron: up = inhale for a high gate, down = exhale for a low one.
+      if (!g.scored) {
+        const cyc = (openTop + openBot) / 2;
+        ctx.strokeStyle = 'rgba(230,240,255,0.55)';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        if (g.high) { ctx.moveTo(x - 9, cyc + 5); ctx.lineTo(x, cyc - 5); ctx.lineTo(x + 9, cyc + 5); }
+        else { ctx.moveTo(x - 9, cyc - 5); ctx.lineTo(x, cyc + 5); ctx.lineTo(x + 9, cyc - 5); }
+        ctx.stroke();
+      }
+    }
+  }
+
+  _drawLantern() {
+    const ctx = this.ctx;
+    const x = LANTERN_X;
+    const y = this._gy(this.breathPos);
+    const t = this._attractT;
+    const r = 42 + 14 * this.breathPos + 8 * this._comboFlash; // bigger on inhale + combo
+
+    // Reflection pooled on the water surface under the lantern.
+    const wy = H - 150;
+    const refl = ctx.createRadialGradient(x, wy + 10, 2, x, wy + 10, 60);
+    refl.addColorStop(0, 'rgba(255,170,90,0.20)');
+    refl.addColorStop(1, 'rgba(255,150,70,0)');
+    ctx.save();
+    ctx.translate(x, wy + 10);
+    ctx.scale(1, 0.35);
+    ctx.fillStyle = refl;
+    ctx.beginPath(); ctx.arc(0, 0, 60, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+
+    // Glow (pulses with the breath, flares on a combo).
+    const glow = ctx.createRadialGradient(x, y, 2, x, y, r);
+    glow.addColorStop(0, 'rgba(255,214,130,' + (0.9 + 0.1 * this._comboFlash) + ')');
+    glow.addColorStop(0.5, 'rgba(255,150,70,0.42)');
+    glow.addColorStop(1, 'rgba(255,120,40,0)');
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+    // Paper lantern body.
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(Math.sin(t * 1.4) * 0.05);
+    ctx.fillStyle = '#ffdca0';
+    ctx.strokeStyle = '#c97b3a';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 15, 20, 0, 0, Math.PI * 2);
+    ctx.fill(); ctx.stroke();
+    ctx.fillStyle = '#ff914d';
+    ctx.beginPath(); ctx.arc(0, 2, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.restore();
+  }
+
+  _drawWaveStrip() {
+    const ctx = this.ctx;
+    const x0 = 24, y0 = H - 128, w = W - 48, h = 80;
+    ctx.fillStyle = 'rgba(8,14,28,0.72)';
+    ctx.strokeStyle = 'rgba(120,150,210,0.35)';
+    ctx.lineWidth = 1;
+    this._roundRect(x0, y0, w, h, 10); ctx.fill(); ctx.stroke();
+    // Midline.
+    ctx.strokeStyle = 'rgba(120,150,210,0.2)';
+    ctx.beginPath(); ctx.moveTo(x0, y0 + h / 2); ctx.lineTo(x0 + w, y0 + h / 2); ctx.stroke();
+    // Wave.
+    ctx.strokeStyle = this.sig.valid ? '#6fd3ff' : '#8a90a5';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    const n = this.wave.length;
+    for (let i = 0; i < n; i++) {
+      const xx = x0 + (i / (this.WAVE_LEN - 1)) * w;
+      const yy = y0 + h - this.wave[i] * h;
+      if (i === 0) ctx.moveTo(xx, yy); else ctx.lineTo(xx, yy);
+    }
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(180,200,230,0.8)';
+    ctx.font = '12px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('live breathing signal', x0 + 10, y0 + 16);
+  }
+
+  _drawHud() {
+    const ctx = this.ctx;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#eaf0ff';
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillText('Score ' + this.score, 24, 36);
+    ctx.font = '14px system-ui, sans-serif';
+    ctx.fillStyle = '#9fb0d0';
+    const br = this.sig.breathingRate != null ? this.sig.breathingRate.toFixed(0) : '—';
+    const pr = this.sig.pulse != null ? this.sig.pulse.toFixed(0) : '—';
+    ctx.fillText('Breathing ' + br + '/min', 24, 58);
+    ctx.fillText('Pulse ' + pr + ' bpm', 180, 58);
+    // Calm meter — kept on the LEFT so the top-right stays clear for the
+    // camera preview in the Electron build.
+    const calm = this._calm();
+    ctx.fillStyle = '#9fb0d0';
+    ctx.font = '13px system-ui, sans-serif';
+    ctx.fillText('calm', 24, 84);
+    ctx.fillStyle = 'rgba(255,255,255,0.12)';
+    this._roundRect(66, 75, 120, 10, 5); ctx.fill();
+    ctx.fillStyle = '#7ef0b0';
+    this._roundRect(66, 75, 120 * calm, 10, 5); ctx.fill();
+    // Timer + combo, centered (also away from the camera preview).
+    if (this.phase === Phase.PLAYING) {
+      const left = Math.max(0, RUN_SECONDS - (performance.now() - this.runStart) / 1000);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#eaf0ff';
+      ctx.font = 'bold 20px system-ui, sans-serif';
+      ctx.fillText(left.toFixed(0) + 's', W / 2, 36);
+    }
+    if (this.combo > 1) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#ffd37a';
+      ctx.font = 'bold 18px system-ui, sans-serif';
+      ctx.fillText('combo x' + this.combo, W / 2, 60);
+    }
+    // Popups.
+    for (const p of this.popups) {
+      ctx.globalAlpha = clamp(p.life, 0, 1);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = p.good ? '#9df0bd' : '#f0a0a0';
+      ctx.font = 'bold 18px system-ui, sans-serif';
+      ctx.fillText(p.text, p.x, p.y);
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  _drawCalibrate() {
+    const ctx = this.ctx;
+    const el = (performance.now() - this.calibStart) / 1000;
+    const left = Math.max(0, this._calibDur - el);
+    const waiting = left <= 0 && !this.norm.ready(); // time's up but no breath range yet
+    this._panel();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#eaf0ff';
+    ctx.font = 'bold 30px system-ui, sans-serif';
+    ctx.fillText(this._calibDur <= READY_SECONDS ? 'Get ready…' : 'Breathe normally…', W / 2, H / 2 - 20);
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillStyle = '#9fb0d0';
+    const sub = waiting
+      ? 'Looking for your breath — center your face in the camera'
+      : (this.sig.valid ? 'Learning your breath' : (this.sig.hint || 'Line up your face with the camera'));
+    ctx.fillText(sub, W / 2, H / 2 + 12);
+    ctx.font = 'bold 22px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd37a';
+    ctx.fillText(waiting ? '…' : Math.ceil(left) + '', W / 2, H / 2 + 52);
+  }
+
+  _drawFinished() {
+    const ctx = this.ctx;
+    this._panel();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#eaf0ff';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.fillText('Driftlight', W / 2, H / 2 - 92);
+    ctx.font = 'bold 44px system-ui, sans-serif';
+    ctx.fillStyle = '#ffd37a';
+    ctx.fillText(this.rank(), W / 2, H / 2 - 44);
+    ctx.fillStyle = '#eaf0ff';
+    ctx.font = 'bold 30px system-ui, sans-serif';
+    ctx.fillText(this.score + ' points', W / 2, H / 2);
+    ctx.font = '16px system-ui, sans-serif';
+    ctx.fillStyle = '#9fb0d0';
+    const avgCalm = this.calmCount ? Math.round((this.calmSum / this.calmCount) * 100) : 0;
+    ctx.fillText('gates caught ' + this.hits + '/' + this.gatesSeen + '   best combo x' + this.bestCombo + '   calm ' + avgCalm + '%', W / 2, H / 2 + 30);
+    if (this._newBest) {
+      ctx.fillStyle = '#ffd37a';
+      ctx.font = 'bold 17px system-ui, sans-serif';
+      ctx.fillText('★ NEW BEST ★', W / 2, H / 2 + 56);
+    } else {
+      ctx.fillStyle = '#7fb0ff';
+      ctx.fillText('best ' + this.highScore, W / 2, H / 2 + 54);
+    }
+    ctx.fillStyle = '#cfe0ff';
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText('Press  Space  to play again', W / 2, H / 2 + 92);
+  }
+
+  _drawAttract() {
+    const ctx = this.ctx;
+    this._drawWaveStrip();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#ffdca0';
+    ctx.font = 'bold 54px system-ui, sans-serif';
+    ctx.fillText('Driftlight', W / 2, H / 2 - 40);
+    ctx.fillStyle = '#cfe0ff';
+    ctx.font = '18px system-ui, sans-serif';
+    ctx.fillText('A game you play by breathing. No hands.', W / 2, H / 2);
+    ctx.fillStyle = '#9fb0d0';
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText('Inhale to lift the lantern, exhale to let it fall.', W / 2, H / 2 + 28);
+    ctx.fillText('Guide it through the gates in time with your breath.', W / 2, H / 2 + 50);
+    if (this.highScore > 0) {
+      ctx.fillStyle = '#7fb0ff';
+      ctx.font = '14px system-ui, sans-serif';
+      ctx.fillText('best ' + this.highScore, W / 2, H / 2 + 74);
+    }
+    const pulse = 0.5 + 0.5 * Math.sin(this._attractT * 2);
+    ctx.globalAlpha = 0.6 + 0.4 * pulse;
+    ctx.fillStyle = '#ffd37a';
+    ctx.font = 'bold 20px system-ui, sans-serif';
+    ctx.fillText('Press  Space  to begin', W / 2, H / 2 + 104);
+    ctx.globalAlpha = 1;
+  }
+
+  _panel() {
+    const ctx = this.ctx;
+    ctx.fillStyle = 'rgba(5,8,18,0.72)';
+    this._roundRect(W / 2 - 260, H / 2 - 130, 520, 280, 16); ctx.fill();
+    ctx.strokeStyle = 'rgba(120,150,210,0.35)';
+    ctx.lineWidth = 1; ctx.stroke();
+  }
+
+  _roundRect(x, y, w, h, r) {
+    const ctx = this.ctx;
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  _emit() {
+    this.onState({
+      phase: this.phase, score: this.score, combo: this.combo,
+      rank: this.rank(), highScore: this.highScore,
+      breathingRate: this.sig.breathingRate, pulse: this.sig.pulse,
+      valid: this.sig.valid, hint: this.sig.hint,
+    });
+  }
+
+  _loadHigh() {
+    try { return parseInt(localStorage.getItem('driftlight_high') || '0', 10) || 0; }
+    catch { return 0; }
+  }
+  _saveHigh() {
+    try { localStorage.setItem('driftlight_high', String(this.highScore)); } catch {}
+  }
+}
+
+export { DriftlightGame, Phase, RUN_SECONDS };

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:; media-src blob:;">
+  <title>Driftlight</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="stage">
+    <canvas id="game"></canvas>
+
+    <!-- Small camera preview so the player can line up their face, and so the
+         live Presage signal is visibly coming from the camera. -->
+    <div id="cam-wrap">
+      <video id="cam" autoplay playsinline muted></video>
+      <div class="cam-label">camera</div>
+    </div>
+
+    <div id="banner" class="banner" hidden></div>
+
+    <div id="footer">
+      <label id="calm-toggle"><input type="checkbox" id="calm-mode"> Calm mode — relaxed, no misses</label>
+      <span class="hint">Space = play · Esc = menu</span>
+    </div>
+  </div>
+
+  <script src="./dist/renderer.bundle.js"></script>
+</body>
+</html>

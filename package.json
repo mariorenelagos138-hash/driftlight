@@ -1,0 +1,50 @@
+{
+  "name": "driftlight",
+  "version": "1.0.0",
+  "description": "A calm arcade game you play with your breathing — powered by the Presage SmartSpectra contactless-vitals SDK.",
+  "license": "MIT",
+  "main": "main.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "start": "node build.mjs && electron .",
+    "start:sim": "cross-env DRIFTLIGHT_SIM=1 node build.mjs && cross-env DRIFTLIGHT_SIM=1 electron .",
+    "dist:win": "node build.mjs && electron-builder --win --x64"
+  },
+  "dependencies": {
+    "@smartspectra/node-sdk": "latest"
+  },
+  "devDependencies": {
+    "cross-env": "^7.0.3",
+    "electron": "43.8.1",
+    "electron-builder": "^26.6.0",
+    "esbuild": "^0.25.0"
+  },
+  "build": {
+    "appId": "com.driftlight.app",
+    "productName": "Driftlight",
+    "directories": { "output": "release" },
+    "files": [
+      "main.js",
+      "index.html",
+      "styles.css",
+      "dist/**",
+      "!apikey.txt"
+    ],
+    "win": {
+      "target": "nsis",
+      "extraResources": [
+        { "from": "node_modules/@smartspectra/node-sdk-win32-${arch}/", "to": "smartspectra/" }
+      ]
+    },
+    "mac": {
+      "extraResources": [
+        { "from": "node_modules/@smartspectra/node-sdk-darwin-${arch}/", "to": "smartspectra/" }
+      ]
+    },
+    "linux": {
+      "extraResources": [
+        { "from": "node_modules/@smartspectra/node-sdk-linux-${arch}/", "to": "smartspectra/" }
+      ]
+    }
+  }
+}
