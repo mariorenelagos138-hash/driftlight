@@ -23,7 +23,7 @@ Entering **both** open prize categories (it also stands as an overall entry):
 
 The Presage SmartSpectra SDK reads my **breathing waveform** from the camera, and Driftlight maps it straight onto a floating paper lantern. Breathe in, the lantern rises. Breathe out, it drifts down. Gates scroll toward you — some high, some low — and you thread the lantern through them by timing your breath.
 
-But breathing is only the controller for the *position*. Driftlight layers on five more live signals so your whole body plays: your **pulse** makes the lantern's glow beat with your heart, your **breathing rate** and **HRV** drive a *calm* meter that pays out more when you're relaxed, a **blink** sparks the lantern to collect floating bonus motes, and a **smile** makes it bloom and multiplies your score. Unlike the calm "sandboxes" in the challenge, Driftlight is a real **skill arcade game** — score, combos, ranks — that just happens to have no buttons.
+But breathing is only the *position*. Driftlight layers on three more live signals: your **pulse** makes the lantern's glow beat with your heart, and your **breathing rate** and **HRV** drive a *calm* meter that pays out more when you stay relaxed. On top of that it's built like a real arcade game — a score that climbs, combos, S/A/B ranks, gates that tighten and start drifting as you go, a soft reactive "plop" when you clear one, and a scene that slowly turns from starry night to a golden sunrise as the run goes on. Unlike the calm "sandboxes" in the challenge, Driftlight is a real **skill arcade game** that just happens to have no buttons.
 
 The live signal stays on screen the whole time as a moving waveform, so you literally watch your own breath steering the game. And because it needs no hands, anyone who can breathe in front of a camera can play it.
 
@@ -35,21 +35,22 @@ You'll see the live camera preview, the breathing waveform reacting to real brea
 
 ## Live Signals Used
 
-Driftlight is driven by **six** live Presage signals, each mapped to something you can *see*:
+Driftlight is driven by **four** live Presage signals, each mapped to something you can *see*:
 
 - **Breathing waveform** (`breathing.upperTrace`) → the lantern's live vertical position. The core control signal, updating continuously.
 - **Breathing rate** (`breathing.rate`) → the *calm* score multiplier + on-screen readout.
 - **Pulse rate** (`cardio.pulseRate`) → the lantern's glow **beats with your heart**, in real time, at your bpm.
 - **Heart-rate variability** (`cardio.hrv.rmssd`) → folded into the *calm* meter (higher HRV = calmer) + on-screen readout.
-- **Blink** (`face.blinking`) → each blink **sparks the lantern**; time a blink as a glowing mote meets the lantern to collect it for bonus points (a breath + blink skill combo).
-- **Smile** (`face.expression`, HAPPY) → **smile to burn brighter** — the lantern blooms and your score multiplier climbs while you hold the smile.
+
+*(I also built blink and smile mechanics on `face.blinking` / `face.expression`, but requesting the face metrics put the SDK's processing pipeline into an error state on my win32-x64 setup and dropped every frame — so I ship the four signals above, which run rock-solid, and the game degrades gracefully if any signal is unavailable.)*
 
 ## How I Built It
 
 I started with one bet: if the game engine never knows *where* the breath signal comes from, I can build the whole thing before the camera even works. So Driftlight is split in two.
 
-- **The engine** (`game.js`) is signal-agnostic — it just wants `{ breath, breathingRate, pulse, hrv, smile, blink }` samples. One adapter feeds it real SmartSpectra metrics; a second, *simulated* adapter feeds it a synthetic breathing wave. I built and tuned all of the gameplay in a plain browser against the simulator, then swapped in the real SDK with zero engine changes.
-- **The SDK side** is Electron + the SmartSpectra Node SDK, following the official [electron-quickstart](https://github.com/Presage-Security/SmartSpectra/tree/main/nodejs/samples/electron-quickstart): the main process binds the IPC bridge, the renderer requests `breathingMetrics`, `cardioMetrics` and `faceMetrics`, and decodes each packet (`breathing.upperTrace/rate`, `cardio.pulseRate/hrv`, `face.blinking`, `face.expression`) into one generic sample the engine consumes. Every extra signal is optional — if one isn't available the game degrades gracefully and the breathing control still plays.
+- **The engine** (`game.js`) is signal-agnostic — it just wants `{ breath, breathingRate, pulse, hrv }` samples. One adapter feeds it real SmartSpectra metrics; a second, *simulated* adapter feeds it a synthetic breathing wave. I built and tuned all of the gameplay in a plain browser against the simulator, then swapped in the real SDK with zero engine changes.
+- **The SDK side** is Electron + the SmartSpectra Node SDK, following the official [electron-quickstart](https://github.com/Presage-Security/SmartSpectra/tree/main/nodejs/samples/electron-quickstart): the main process binds the IPC bridge, the renderer requests `breathingMetrics` + `cardioMetrics`, and decodes each packet (`breathing.upperTrace/rate`, `cardio.pulseRate/hrv`) into one generic sample the engine consumes. Each signal is optional — if one isn't available the game degrades gracefully and the breathing control still plays.
+- When the pipeline stalls (a frame-rate dip ends the SmartSpectra session mid-run), the adapter rebuilds it and resumes automatically, so a hiccup shows as a brief "searching…" instead of freezing the game.
 - The breathing trace comes in arbitrary units, so after a short **"breathe normally"** phase the engine tracks a slow baseline and your typical breathing amplitude, **rejects outlier frames** so one bad reading can't jerk the lantern, and maps your live breath onto its range — comfortable whether you breathe shallow or deep.
 - Rendering is plain HTML5 Canvas, no framework, so it runs light on a modest laptop.
 

@@ -23,22 +23,20 @@ camera preview (top-right) visible the whole time. Speak over it or add captions
   > waveform at the bottom moving with my chest."
 - Make sure the waveform visibly rises when you inhale and falls when you exhale.
 
-**0:25–0:50 — Playing with your breath**
+**0:25–0:55 — Playing with your breath**
 - Gameplay begins. Narrate as you play:
   > "Breathe in and the lantern rises; breathe out and it falls. I clear each gate by
   > timing my breath."
-- Catch a few gates so the score and the "combo" jump. Let the viewer see a couple of
-  hits land.
+- Catch a few gates so the score and the "combo" jump, and the soft plop plays. Let the
+  viewer see a couple of hits land.
 - Glance at the readouts:
-  > "It's also reading my breathing rate, pulse and HRV — staying calm multiplies the score."
-- Point out the heartbeat: "and the lantern's glow is beating with my actual pulse."
+  > "It's reading four live signals from one webcam — my breathing rate, pulse and HRV feed
+  > a calm meter, and the lantern's glow beats with my actual pulse."
 
-**0:50–1:10 — Your whole body plays (the other signals)**
-- When a glowing mote drifts in, raise the lantern to it and **blink**. Say:
-  > "A blink sparks the lantern — I time it to grab these bonus motes."
-- Then **smile** and hold it; the lantern blooms and the multiplier climbs. Say:
-  > "And if I smile, it burns brighter and my score multiplier goes up. Six live signals
-  > from one webcam — breathing, pulse, HRV, blink and smile."
+**0:55–1:10 — The journey + the challenge**
+- Point out the sky as the run goes on:
+  > "The longer I last, the more the night turns into sunrise — and the gates get tighter
+  > and start drifting, so I have to track them with my breath."
 
 **1:10–1:25 — Result + the point**
 - Let the run finish (or fast-forward). Show the rank + score screen.
@@ -59,5 +57,5 @@ camera preview (top-right) visible the whole time. Speak over it or add captions
 - Do a practice run first so the calibration is quick and the waveform clearly tracks your breath.
 - If the signal is slow to lock, say so honestly and wait a beat — judges know camera vitals need a moment to stabilize.
 - Keep it to one or two takes; authenticity beats polish here.
-- Practice the **blink-to-collect** once (raise the lantern to the mote, then blink) and
-  holding a **smile** so both read clearly on camera — those show the face signals working.
+- **Sound:** record with system audio on so the ambient plops are captured; headphones while
+  you play avoid echo. (Press **M** in-game if you'd rather keep it silent.)

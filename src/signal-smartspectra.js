@@ -5,13 +5,14 @@
 // those metrics into the generic samples the game engine consumes, so the
 // engine itself never depends on the SDK.
 //
-// Live signals used by Driftlight (six live Presage signals):
+// Live signals used by Driftlight:
 //   - breathing.upperTrace  -> breathRaw (the lantern's vertical position)
 //   - breathing.rate        -> breathingRate (HUD + calm score)
 //   - cardio.pulseRate      -> pulse (lantern heartbeat glow + HUD + calm)
 //   - cardio.hrv.rmssd      -> hrv (calm meter + HUD)
-//   - face.blinking         -> blink (spark flare + collect bonus motes)
-//   - face.expression HAPPY -> smile (warm-glow score multiplier + bloom)
+// Face metrics (blink/smile) are parsed below but not requested: on this
+// win32-x64 runtime requesting them puts the whole pipeline into a terminal
+// error, so they stay dormant and the parsing is a harmless no-op.
 
 'use strict';
 
@@ -21,7 +22,6 @@ const {
   ValidationCode,
   breathingMetrics,
   cardioMetrics,
-  faceMetrics,
 } = require('@smartspectra/node-sdk/renderer');
 const { decodeMetrics } = require('@smartspectra/node-sdk/messages');
 
@@ -40,16 +40,52 @@ export function createSmartSpectraSignal(game, opts) {
 
   let sdk = null;
   let started = false;
-  let lastBlink = false; // for rising-edge blink detection
+  let lastBlink = false;       // for rising-edge blink detection
+  let currentStream = null;    // host-supplied MediaStream, re-bound on recovery
+  let everRunning = false;     // seen kRunning at least once this session
+  let recovering = false;      // a reset()+start() cycle is in flight
+  let recoverTimer = null;
 
   const VALIDATION_NAMES = Object.fromEntries(
     Object.entries(ValidationCode).map(([k, v]) => [v, k.replace(/^k/, '')]),
   );
 
+  // The SmartSpectra session can end on its own mid-game — most often
+  // kSustainedLowFrameRate (14): while the game renders, the camera frame rate
+  // dips below the threshold, the SDK ends the session, and every later frame
+  // trips kInvalidState. When that happens the breathing signal just stops and
+  // the lantern freezes. So whenever the pipeline drops out of Running (or
+  // errors) while we still want to play, rebuild it and start again. The brief
+  // gap shows as "searching" in the HUD, then the signal resumes.
+  async function recover(why) {
+    if (!started || recovering) return;
+    recovering = true;
+    everRunning = false;
+    onStatus({ type: 'recover', why });
+    game.pushSignal({ valid: false, hint: 'Reconnecting signal…' });
+    try {
+      try { await sdk.reset(); } catch {}
+      if (currentStream) { try { sdk.useMediaStream(currentStream); } catch {} }
+      await sdk.start();
+      recovering = false;
+    } catch (e) {
+      // Pipeline not ready yet — back off briefly and try again.
+      recovering = false;
+      if (started) {
+        clearTimeout(recoverTimer);
+        recoverTimer = setTimeout(() => recover('retry'), 1500);
+      }
+    }
+  }
+
   function build() {
     sdk = new SmartSpectraSDK({
       apiKey,
-      requestedMetrics: [...breathingMetrics, ...cardioMetrics, ...faceMetrics],
+      // Face metrics (landmarks/blink/expression) put the SDK pipeline into a
+      // terminal error state on this win32-x64 runtime, which drops ALL frames —
+      // so we request only breathing + cardio (breathing waveform + rate, pulse,
+      // HRV), which run reliably. Blink/smile parsing below stays as a no-op.
+      requestedMetrics: [...breathingMetrics, ...cardioMetrics],
       enableAccumulatedOutput: false,
     });
 
@@ -71,6 +107,14 @@ export function createSmartSpectraSignal(game, opts) {
 
     sdk.on('processingStatus', (status) => {
       onStatus({ type: 'processing', status });
+      if (status === ProcessingStatus.kRunning) { everRunning = true; return; }
+      // Only treat a drop as a fault once we've actually been Running (so the
+      // normal kUninitialized -> kStarting -> kRunning climb on first start
+      // doesn't trigger a spurious recovery).
+      if (started && everRunning && !recovering &&
+          (status === ProcessingStatus.kError || status === ProcessingStatus.kIdle)) {
+        recover('status:' + status);
+      }
     });
 
     sdk.on('metrics', (buf) => {
@@ -104,6 +148,9 @@ export function createSmartSpectraSignal(game, opts) {
     sdk.on('error', (code, message, retryable) => {
       onStatus({ type: 'error', code, message, retryable });
       game.pushSignal({ valid: false, hint: 'Camera/SDK error: ' + message });
+      // Most errors end the session (e.g. 14 kSustainedLowFrameRate). Rebuild
+      // and resume so one frame-rate dip doesn't freeze the game for good.
+      if (started) recover('error:' + code);
     });
   }
 
@@ -121,6 +168,7 @@ export function createSmartSpectraSignal(game, opts) {
           audio: false,
         });
         if (videoEl) { videoEl.srcObject = stream; videoEl.play().catch(() => {}); }
+        currentStream = stream;
         sdk.useMediaStream(stream);
       } catch (e) {
         // Fall back to the SDK's own camera acquisition (emits streamAvailable).
@@ -135,9 +183,13 @@ export function createSmartSpectraSignal(game, opts) {
 
   async function stop() {
     started = false;
+    recovering = false;
+    everRunning = false;
+    clearTimeout(recoverTimer);
     try { if (sdk) await sdk.stop(); } catch {}
     if (videoEl) videoEl.srcObject = null;
     if (sdk) { try { sdk.destroy(); } catch {} sdk = null; }
+    currentStream = null;
   }
 
   return { start, stop };

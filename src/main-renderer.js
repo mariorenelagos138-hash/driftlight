@@ -25,8 +25,14 @@ const calmModeEl = document.getElementById('calm-mode');
 
 function fitCanvas() {
   const r = canvas.getBoundingClientRect();
-  canvas.width = Math.round(r.width * (window.devicePixelRatio || 1));
-  canvas.height = Math.round(r.height * (window.devicePixelRatio || 1));
+  // Cap the backing-store resolution. The game is a 960x600 design scaled to
+  // fit, drawn with full-screen gradient fills every frame; on a HiDPI display
+  // an uncapped devicePixelRatio (1.5-2x) means 2-4x the pixels to fill each
+  // frame, which is what caused the stutter. 1x is plenty for this soft,
+  // glow-based art and keeps the frame rate smooth while the camera streams.
+  const dpr = Math.min(window.devicePixelRatio || 1, 1);
+  canvas.width = Math.round(r.width * dpr);
+  canvas.height = Math.round(r.height * dpr);
 }
 window.addEventListener('resize', fitCanvas);
 fitCanvas();
@@ -78,6 +84,10 @@ window.addEventListener('keydown', (e) => {
     if (game.phase === 'attract' || game.phase === 'finished') game.begin();
   } else if (e.code === 'Escape') {
     game.toAttract();
+  } else if (e.code === 'KeyM') {
+    const on = game.audio.toggle();
+    showBanner(on ? 'Sound on' : 'Sound muted', '');
+    setTimeout(() => showBanner('', ''), 1200);
   }
 });
 
