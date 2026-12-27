@@ -29,6 +29,7 @@ export function startSimSignal(game, opts = {}) {
   const period = 60 / ratePerMin;          // seconds per breath
   let baseline = 100;                       // arbitrary drifting baseline
   const amp = 40;
+  let nextBlink = 2.5;                      // seconds until the next simulated blink
 
   const id = setInterval(() => {
     t += 0.033;
@@ -40,13 +41,18 @@ export function startSimSignal(game, opts = {}) {
     }
     const noise = (Math.random() - 0.5) * 2;
     const breathRaw = baseline + phase * amp + noise;
-    game.pushSignal({
+    const sample = {
       breathRaw,
       breathingRate: ratePerMin + Math.sin(t * 0.1) * 0.6,
       pulse: 70 + Math.sin(t * 0.07) * 4,
+      hrv: 48 + Math.sin(t * 0.08) * 14,              // rmssd ms, drifts
+      smile: Math.max(0, Math.sin(t * 0.25)),         // periodic "smile" 0..1
       valid: true,
       hint: 'Simulated signal',
-    });
+    };
+    // Occasional simulated blink event.
+    if (t >= nextBlink) { sample.blink = true; nextBlink = t + 2.2 + Math.random() * 1.6; }
+    game.pushSignal(sample);
   }, 33);
 
   return function stop() {

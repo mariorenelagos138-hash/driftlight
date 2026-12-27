@@ -5,10 +5,13 @@
 // those metrics into the generic samples the game engine consumes, so the
 // engine itself never depends on the SDK.
 //
-// Live signals used by Driftlight:
+// Live signals used by Driftlight (six live Presage signals):
 //   - breathing.upperTrace  -> breathRaw (the lantern's vertical position)
 //   - breathing.rate        -> breathingRate (HUD + calm score)
-//   - cardio.pulseRate      -> pulse (HUD + calm score)
+//   - cardio.pulseRate      -> pulse (lantern heartbeat glow + HUD + calm)
+//   - cardio.hrv.rmssd      -> hrv (calm meter + HUD)
+//   - face.blinking         -> blink (spark flare + collect bonus motes)
+//   - face.expression HAPPY -> smile (warm-glow score multiplier + bloom)
 
 'use strict';
 
@@ -18,13 +21,17 @@ const {
   ValidationCode,
   breathingMetrics,
   cardioMetrics,
+  faceMetrics,
 } = require('@smartspectra/node-sdk/renderer');
 const { decodeMetrics } = require('@smartspectra/node-sdk/messages');
+
+const EXPRESSION_HAPPY = 5; // presage.smartspectra.ExpressionType.HAPPY
 
 function last(arr) {
   if (!arr || arr.length === 0) return null;
   return arr[arr.length - 1];
 }
+function clamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 
 export function createSmartSpectraSignal(game, opts) {
   const apiKey = opts.apiKey;
@@ -33,6 +40,7 @@ export function createSmartSpectraSignal(game, opts) {
 
   let sdk = null;
   let started = false;
+  let lastBlink = false; // for rising-edge blink detection
 
   const VALIDATION_NAMES = Object.fromEntries(
     Object.entries(ValidationCode).map(([k, v]) => [v, k.replace(/^k/, '')]),
@@ -41,7 +49,7 @@ export function createSmartSpectraSignal(game, opts) {
   function build() {
     sdk = new SmartSpectraSDK({
       apiKey,
-      requestedMetrics: [...breathingMetrics, ...cardioMetrics],
+      requestedMetrics: [...breathingMetrics, ...cardioMetrics, ...faceMetrics],
       enableAccumulatedOutput: false,
     });
 
@@ -76,6 +84,20 @@ export function createSmartSpectraSignal(game, opts) {
       if (rate && typeof rate.value === 'number') sample.breathingRate = rate.value;
       const pulse = last(m.cardio && m.cardio.pulseRate);
       if (pulse && typeof pulse.value === 'number') sample.pulse = pulse.value;
+      const hrv = last(m.cardio && m.cardio.hrv);
+      if (hrv && typeof hrv.rmssd === 'number') sample.hrv = hrv.rmssd;
+      // Smile strength from the HAPPY expression confidence (0..1).
+      const expr = last(m.face && m.face.expression);
+      if (expr && Array.isArray(expr.scores)) {
+        const happy = expr.scores.find((x) => x && x.type === EXPRESSION_HAPPY);
+        if (happy && typeof happy.confidence === 'number') sample.smile = clamp01(happy.confidence / 100);
+      }
+      // Blink as a one-shot event on the rising edge of detection.
+      const blink = last(m.face && m.face.blinking);
+      if (blink && typeof blink.detected === 'boolean') {
+        if (blink.detected && !lastBlink) sample.blink = true;
+        lastBlink = blink.detected;
+      }
       if (Object.keys(sample).length) game.pushSignal(sample);
     });
 

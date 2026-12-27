@@ -48,6 +48,29 @@ const RANKS = [
 function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
 function lerp(a, b, t) { return a + (b - a) * t; }
 
+// Turn a raw SmartSpectra validation code/hint (e.g. "ChestNotVisible",
+// "NoFaceFound") into one short, friendly line of camera guidance the player can
+// actually act on. Unknown hints fall through unchanged (just trimmed).
+function humanizeHint(raw) {
+  if (!raw) return 'Center your face in the camera';
+  const s = String(raw);
+  const map = [
+    [/no\s*face|facenotfound|nofacefound/i, 'No face detected — sit in front of the camera'],
+    [/chest/i,                 'Lean back a little so your chest and shoulders show'],
+    [/facetoolow|toolow/i,     'Move up — your face is a bit low in the frame'],
+    [/facetoohigh|toohigh/i,   'Move down — your face is a bit high in the frame'],
+    [/notcentered/i,           'Center your face in the frame'],
+    [/notforward/i,            'Face the camera straight on'],
+    [/motion/i,                'Hold still for a moment'],
+    [/framerate|frame\s*rate/i,'Keep this window in front so the camera stays smooth'],
+    [/toofar|too\s*far/i,      'Move a little closer to the camera'],
+    [/tooclose|too\s*close/i,  'Move back a little from the camera'],
+    [/light|dark|bright/i,     'Add more even light on your face'],
+  ];
+  for (const [re, msg] of map) if (re.test(s)) return msg;
+  return s.length > 52 ? s.slice(0, 51) + '…' : s;
+}
+
 // Turns the SDK's arbitrary-unit breathing trace into a stable 0..1 position.
 // The real signal drifts in baseline and carries occasional large spikes (face
 // re-acquisition, motion), so instead of raw min/max — which one spike can
@@ -113,6 +136,8 @@ class DriftlightGame {
       breath: 0.5,       // normalized 0..1 (1 = full inhale, top)
       breathingRate: null,
       pulse: null,
+      hrv: null,         // rmssd ms (feeds the calm meter)
+      smile: 0,          // 0..1 happy-expression strength (warm-glow multiplier)
       valid: false,
       hint: 'Waiting for the camera…',
     };
@@ -137,6 +162,11 @@ class DriftlightGame {
     this.nextHigh = true;
 
     this.popups = [];        // floating score text
+    this.particles = [];     // spark burst on a clean gate pass
+    this.motes = [];         // bonus motes you collect with a blink
+    this._lastBlinkAt = 0;   // debounce blink events
+    this._lastMoteAt = 0;    // last mote spawn (run time, s)
+    this._smileMult = 1;     // smoothed smile score multiplier
     this._raf = null;
     this._last = performance.now();
     this._attractT = 0;
@@ -144,6 +174,7 @@ class DriftlightGame {
     this._calibDur = CALIBRATE_SECONDS;
     this._newBest = false;
     this._comboFlash = 0;    // brief glow when the combo climbs
+    this._hbPhase = 0;       // heartbeat phase, advanced by the live pulse rate
 
     this.highScore = this._loadHigh();
 
@@ -164,8 +195,37 @@ class DriftlightGame {
     }
     if (s.breathingRate != null) this.sig.breathingRate = s.breathingRate;
     if (s.pulse != null) this.sig.pulse = s.pulse;
+    if (s.hrv != null) this.sig.hrv = s.hrv;
+    if (s.smile != null) this.sig.smile = clamp(s.smile, 0, 1);
+    if (s.blink) this._onBlink();
     if (s.valid != null) this.sig.valid = s.valid;
     if (s.hint != null) this.sig.hint = s.hint;
+  }
+
+  // A blink sparks the lantern and collects a nearby bonus mote (the blink is a
+  // deliberate, skill-timed action — line a mote up with the lantern, then blink).
+  _onBlink() {
+    const now = performance.now();
+    if (now - this._lastBlinkAt < 280) return; // debounce natural rapid blinks
+    this._lastBlinkAt = now;
+    const lx = LANTERN_X, ly = this._gy(this.breathPos);
+    this._burst(lx, ly);
+    if (this.phase !== Phase.PLAYING) return;
+    let best = null, bestD = 95; // collection radius
+    for (const mo of this.motes) {
+      if (mo.collected) continue;
+      const d = Math.hypot(mo.x - lx, mo.y - ly);
+      if (d < bestD) { bestD = d; best = mo; }
+    }
+    if (best) {
+      best.collected = true;
+      const gained = 150;
+      this.score += gained;
+      this._comboFlash = 1;
+      this._burst(best.x, best.y);
+      this.popups.push({ x: best.x, y: best.y - 12, life: 1.2, text: '+' + gained + ' \u2726', good: true });
+      this._emit();
+    }
   }
 
   // Begin: calibrate first, then auto-roll into the run. On a replay we already
@@ -196,8 +256,8 @@ class DriftlightGame {
   _resetRun() {
     this.score = 0; this.combo = 0; this.bestCombo = 0; this.hits = 0;
     this.gatesSeen = 0; this.calmSum = 0; this.calmCount = 0;
-    this.gates = []; this.popups = [];
-    this.nextHigh = true; this.lastGateAt = -999;
+    this.gates = []; this.popups = []; this.particles = []; this.motes = [];
+    this.nextHigh = true; this.lastGateAt = -999; this._lastMoteAt = -999; this._smileMult = 1;
   }
 
   _startPlaying() {
@@ -222,13 +282,16 @@ class DriftlightGame {
   }
 
   _calm() {
-    // 0..1 steadiness-and-calm proxy from breathing rate (slow = calm) and
-    // pulse (low = calm). Both optional; informational, never medical.
+    // 0..1 steadiness-and-calm proxy from breathing rate (slow = calm), pulse
+    // (low = calm) and HRV (higher rmssd = calmer, better recovery). All
+    // optional; informational, never medical.
     let c = 0.5;
     const br = this.sig.breathingRate;
     if (br != null) c = clamp(1 - (br - 5) / 16, 0.2, 1); // ~5/min -> calm
     const p = this.sig.pulse;
     if (p != null) c = (c + clamp(1 - (p - 55) / 55, 0.2, 1)) / 2;
+    const h = this.sig.hrv;
+    if (h != null) c = (c * 2 + clamp((h - 20) / 60, 0.2, 1)) / 3; // ~80ms -> calm
     return c;
   }
 
@@ -250,6 +313,12 @@ class DriftlightGame {
     this.breathPos = lerp(this.breathPos, this.sig.breath, 0.18);
     if (this._comboFlash > 0) this._comboFlash = Math.max(0, this._comboFlash - dt * 2.2);
 
+    // Advance the heartbeat phase at the player's real pulse rate, so the
+    // lantern visibly beats with their heart (a second live Presage signal
+    // you can see, not just read).
+    const bpm = this.sig.pulse != null ? clamp(this.sig.pulse, 40, 180) : 0;
+    if (bpm > 0) this._hbPhase += dt * (bpm / 60);
+
     // Record wave strip.
     this.wave.push(this.sig.breath);
     if (this.wave.length > this.WAVE_LEN) this.wave.shift();
@@ -268,6 +337,10 @@ class DriftlightGame {
     for (const p of this.popups) { p.life -= dt; p.y -= 24 * dt; }
     this.popups = this.popups.filter((p) => p.life > 0);
 
+    // Spark particles (gate-pass burst).
+    for (const p of this.particles) { p.life -= dt; p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 140 * dt; }
+    this.particles = this.particles.filter((p) => p.life > 0);
+
     this._draw();
     this._raf = requestAnimationFrame(this._loop);
   }
@@ -285,6 +358,22 @@ class DriftlightGame {
     const calm = this._calm();
     this.calmSum += calm; this.calmCount++;
 
+    // A held smile warms the glow and boosts the score (eased, so it ramps).
+    const smileTarget = 1 + 0.6 * clamp(this.sig.smile, 0, 1);
+    this._smileMult = lerp(this._smileMult, smileTarget, 0.12);
+
+    // Occasionally float a bonus mote across the lane. Raise the lantern to it
+    // with your breath, then blink to collect it — breath + blink skill combo.
+    if (runT - this._lastMoteAt >= 7.5) {
+      this._lastMoteAt = runT;
+      this.motes.push({ t0: runT, x: GATE_X_START, y: this._gy(0.3 + Math.random() * 0.4), collected: false });
+    }
+    for (const mo of this.motes) {
+      const prog = (runT - mo.t0) / GATE_TRAVEL;
+      mo.x = lerp(GATE_X_START, GATE_X_END, prog);
+    }
+    this.motes = this.motes.filter((mo) => !mo.collected && (runT - mo.t0) / GATE_TRAVEL < 1.1);
+
     // Score each gate exactly when it reaches the lantern plane (SCORE_PROG),
     // so the check lands on the frame the player sees the gate at the lantern.
     for (const g of this.gates) {
@@ -299,7 +388,8 @@ class DriftlightGame {
           this.combo++;
           this.bestCombo = Math.max(this.bestCombo, this.combo);
           this._comboFlash = 1;
-          const gained = Math.round((100 + Math.min(this.combo, 10) * 10) * (0.6 + 0.8 * calm));
+          this._burst(LANTERN_X, this._gy(g.center));
+          const gained = Math.round((100 + Math.min(this.combo, 10) * 10) * (0.6 + 0.8 * calm) * this._smileMult);
           this.score += gained;
           this.popups.push({ x: LANTERN_X, y: this._gy(g.center) - 22, life: 1.1, text: '+' + gained, good: true });
         } else if (this.calmMode) {
@@ -308,7 +398,7 @@ class DriftlightGame {
           g.result = 'soft';
           this.combo++;
           this.bestCombo = Math.max(this.bestCombo, this.combo);
-          const gained = Math.round((40 + Math.min(this.combo, 10) * 6) * (0.6 + 0.8 * calm));
+          const gained = Math.round((40 + Math.min(this.combo, 10) * 6) * (0.6 + 0.8 * calm) * this._smileMult);
           this.score += gained;
           this.popups.push({ x: LANTERN_X, y: this._gy(this.breathPos) - 22, life: 1.0, text: '+' + gained, good: true });
         } else {
@@ -327,6 +417,20 @@ class DriftlightGame {
   _gy(n) {
     const top = 90, bottom = H - 150;
     return lerp(bottom, top, clamp(n, 0, 1));
+  }
+
+  // A short spark burst when the lantern clears a gate cleanly.
+  _burst(x, y) {
+    for (let i = 0; i < 14; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const sp = 40 + Math.random() * 130;
+      this.particles.push({
+        x, y,
+        vx: Math.cos(a) * sp,
+        vy: Math.sin(a) * sp - 30,
+        life: 0.5 + Math.random() * 0.5,
+      });
+    }
   }
 
   // ---- rendering ----------------------------------------------------------
@@ -348,7 +452,9 @@ class DriftlightGame {
     if (this.phase === Phase.ATTRACT) { this._drawAttract(); return; }
 
     this._drawGates();
+    this._drawMotes();
     this._drawLantern();
+    this._drawParticles();
     this._drawVignette();
     this._drawWaveStrip();
     this._drawHud();
@@ -451,7 +557,12 @@ class DriftlightGame {
     const x = LANTERN_X;
     const y = this._gy(this.breathPos);
     const t = this._attractT;
-    const r = 42 + 14 * this.breathPos + 8 * this._comboFlash; // bigger on inhale + combo
+    // Heartbeat "thump": a quick flare at the start of each beat that decays,
+    // paced by the live pulse. 0 when no pulse is available yet.
+    const frac = this._hbPhase - Math.floor(this._hbPhase);
+    const hb = this.sig.pulse != null ? Math.exp(-frac * 5) : 0; // ~0..1 per beat
+    const sm = clamp(this.sig.smile, 0, 1);                      // smile warms + blooms
+    const r = 42 + 14 * this.breathPos + 8 * this._comboFlash + 5 * hb + 12 * sm;
 
     // Reflection pooled on the water surface under the lantern.
     const wy = H - 150;
@@ -467,8 +578,8 @@ class DriftlightGame {
 
     // Glow (pulses with the breath, flares on a combo).
     const glow = ctx.createRadialGradient(x, y, 2, x, y, r);
-    glow.addColorStop(0, 'rgba(255,214,130,' + (0.9 + 0.1 * this._comboFlash) + ')');
-    glow.addColorStop(0.5, 'rgba(255,150,70,0.42)');
+    glow.addColorStop(0, 'rgba(255,' + Math.round(214 + 30 * sm) + ',130,' + clamp(0.85 + 0.1 * this._comboFlash + 0.12 * hb + 0.15 * sm, 0, 1) + ')');
+    glow.addColorStop(0.5, 'rgba(255,' + Math.round(150 + 40 * sm) + ',70,' + (0.42 + 0.2 * sm) + ')');
     glow.addColorStop(1, 'rgba(255,120,40,0)');
     ctx.fillStyle = glow;
     ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
@@ -485,6 +596,42 @@ class DriftlightGame {
     ctx.fillStyle = '#ff914d';
     ctx.beginPath(); ctx.arc(0, 2, 5, 0, Math.PI * 2); ctx.fill();
     ctx.restore();
+  }
+
+  _drawMotes() {
+    const ctx = this.ctx;
+    const t = this._attractT;
+    for (const mo of this.motes) {
+      if (mo.collected) continue;
+      const pulse = 0.6 + 0.4 * Math.sin(t * 5 + mo.t0);
+      const r = 9 + 3 * pulse;
+      const g = ctx.createRadialGradient(mo.x, mo.y, 1, mo.x, mo.y, r + 8);
+      g.addColorStop(0, 'rgba(180,240,255,' + (0.9 * pulse) + ')');
+      g.addColorStop(0.5, 'rgba(120,200,255,0.4)');
+      g.addColorStop(1, 'rgba(120,200,255,0)');
+      ctx.fillStyle = g;
+      ctx.beginPath(); ctx.arc(mo.x, mo.y, r + 8, 0, Math.PI * 2); ctx.fill();
+      // Four-point sparkle.
+      ctx.strokeStyle = 'rgba(230,250,255,0.9)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(mo.x - r, mo.y); ctx.lineTo(mo.x + r, mo.y);
+      ctx.moveTo(mo.x, mo.y - r); ctx.lineTo(mo.x, mo.y + r);
+      ctx.stroke();
+    }
+  }
+
+  _drawParticles() {
+    const ctx = this.ctx;
+    for (const p of this.particles) {
+      const a = clamp(p.life, 0, 1);
+      ctx.globalAlpha = a;
+      ctx.fillStyle = '#ffd37a';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 2.4 * a + 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
   }
 
   _drawWaveStrip() {
@@ -512,6 +659,12 @@ class DriftlightGame {
     ctx.font = '12px system-ui, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText('live breathing signal', x0 + 10, y0 + 16);
+    // Signal status chip on the right of the strip header.
+    const locked = this.sig.valid;
+    ctx.textAlign = 'right';
+    ctx.fillStyle = locked ? '#7ef0b0' : '#ffcf8a';
+    ctx.fillText(locked ? '\u25cf signal locked' : '\u25cf searching\u2026', x0 + w - 10, y0 + 16);
+    ctx.textAlign = 'left';
   }
 
   _drawHud() {
@@ -522,10 +675,12 @@ class DriftlightGame {
     ctx.fillText('Score ' + this.score, 24, 36);
     ctx.font = '14px system-ui, sans-serif';
     ctx.fillStyle = '#9fb0d0';
-    const br = this.sig.breathingRate != null ? this.sig.breathingRate.toFixed(0) : '—';
-    const pr = this.sig.pulse != null ? this.sig.pulse.toFixed(0) : '—';
+    const br = this.sig.breathingRate != null ? this.sig.breathingRate.toFixed(0) : '\u2014';
+    const pr = this.sig.pulse != null ? this.sig.pulse.toFixed(0) : '\u2014';
+    const hv = this.sig.hrv != null ? this.sig.hrv.toFixed(0) : '\u2014';
     ctx.fillText('Breathing ' + br + '/min', 24, 58);
-    ctx.fillText('Pulse ' + pr + ' bpm', 180, 58);
+    ctx.fillText('Pulse ' + pr + ' bpm', 170, 58);
+    ctx.fillText('HRV ' + hv + ' ms', 300, 58);
     // Calm meter — kept on the LEFT so the top-right stays clear for the
     // camera preview in the Electron build.
     const calm = this._calm();
@@ -536,6 +691,13 @@ class DriftlightGame {
     this._roundRect(66, 75, 120, 10, 5); ctx.fill();
     ctx.fillStyle = '#7ef0b0';
     this._roundRect(66, 75, 120 * calm, 10, 5); ctx.fill();
+    // Smile multiplier (a facial signal) — shows only while you're smiling.
+    if (this._smileMult > 1.05) {
+      ctx.fillStyle = '#ffd37a';
+      ctx.font = 'bold 13px system-ui, sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText('\u263a smile x' + this._smileMult.toFixed(1), 200, 84);
+    }
     // Timer + combo, centered (also away from the camera preview).
     if (this.phase === Phase.PLAYING) {
       const left = Math.max(0, RUN_SECONDS - (performance.now() - this.runStart) / 1000);
@@ -572,10 +734,17 @@ class DriftlightGame {
     ctx.font = 'bold 30px system-ui, sans-serif';
     ctx.fillText(this._calibDur <= READY_SECONDS ? 'Get ready…' : 'Breathe normally…', W / 2, H / 2 - 20);
     ctx.font = '16px system-ui, sans-serif';
-    ctx.fillStyle = '#9fb0d0';
-    const sub = waiting
-      ? 'Looking for your breath — center your face in the camera'
-      : (this.sig.valid ? 'Learning your breath' : (this.sig.hint || 'Line up your face with the camera'));
+    let sub;
+    if (this.sig.valid && this.norm.ready()) {
+      ctx.fillStyle = '#7ef0b0';
+      sub = 'Breath locked — here we go';
+    } else if (this.sig.valid) {
+      ctx.fillStyle = '#9fb0d0';
+      sub = 'Learning your breath… keep breathing normally';
+    } else {
+      ctx.fillStyle = '#ffcf8a';
+      sub = humanizeHint(this.sig.hint);
+    }
     ctx.fillText(sub, W / 2, H / 2 + 12);
     ctx.font = 'bold 22px system-ui, sans-serif';
     ctx.fillStyle = '#ffd37a';
@@ -624,19 +793,30 @@ class DriftlightGame {
     ctx.fillText('A game you play by breathing. No hands.', W / 2, H / 2);
     ctx.fillStyle = '#9fb0d0';
     ctx.font = '15px system-ui, sans-serif';
-    ctx.fillText('Inhale to lift the lantern, exhale to let it fall.', W / 2, H / 2 + 28);
-    ctx.fillText('Guide it through the gates in time with your breath.', W / 2, H / 2 + 50);
+    ctx.fillText('Inhale to lift the lantern, exhale to let it fall.', W / 2, H / 2 + 26);
+    ctx.fillText('Guide it through the gates in time with your breath.', W / 2, H / 2 + 46);
+    ctx.fillStyle = '#9ad0ff';
+    ctx.fillText('Blink to spark a mote \u2726   ·   Smile to burn brighter \u263a', W / 2, H / 2 + 68);
     if (this.highScore > 0) {
       ctx.fillStyle = '#7fb0ff';
       ctx.font = '14px system-ui, sans-serif';
-      ctx.fillText('best ' + this.highScore, W / 2, H / 2 + 74);
+      ctx.fillText('best ' + this.highScore, W / 2, H / 2 + 90);
     }
     const pulse = 0.5 + 0.5 * Math.sin(this._attractT * 2);
     ctx.globalAlpha = 0.6 + 0.4 * pulse;
     ctx.fillStyle = '#ffd37a';
     ctx.font = 'bold 20px system-ui, sans-serif';
-    ctx.fillText('Press  Space  to begin', W / 2, H / 2 + 104);
+    ctx.fillText('Press  Space  to begin', W / 2, H / 2 + 118);
     ctx.globalAlpha = 1;
+    // Live camera guidance, so the player can get in frame before starting.
+    ctx.font = '14px system-ui, sans-serif';
+    if (this.sig.valid) {
+      ctx.fillStyle = '#7ef0b0';
+      ctx.fillText('\u2713 Camera ready — your breath is being detected', W / 2, H / 2 + 146);
+    } else {
+      ctx.fillStyle = '#ffcf8a';
+      ctx.fillText(humanizeHint(this.sig.hint), W / 2, H / 2 + 146);
+    }
   }
 
   _panel() {
@@ -676,4 +856,4 @@ class DriftlightGame {
   }
 }
 
-export { DriftlightGame, Phase, RUN_SECONDS };
+export { DriftlightGame, Phase, RUN_SECONDS, humanizeHint };

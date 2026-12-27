@@ -10,7 +10,7 @@
 
 'use strict';
 
-import { DriftlightGame } from './game.js';
+import { DriftlightGame, humanizeHint } from './game.js';
 import { startSimSignal } from './signal-sim.js';
 import { createSmartSpectraSignal } from './signal-smartspectra.js';
 
@@ -60,7 +60,7 @@ async function boot() {
     videoEl,
     onStatus: (st) => {
       if (st.type === 'error') showBanner('Camera/SDK: ' + st.message, 'err');
-      else if (st.type === 'validation' && !st.ok) showBanner(st.hint || 'Line up your face with the camera', 'warn');
+      else if (st.type === 'validation' && !st.ok) showBanner(humanizeHint(st.hint || st.name), 'warn');
       else showBanner('', '');
     },
   });
